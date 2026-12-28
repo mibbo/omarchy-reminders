@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Remove omarchy-reminders' links and timers. The reminders themselves stay in
+# ~/.local/state/omarchy-reminders.
+
+set -euo pipefail
+
+systemctl --user stop 'remind-me-*.timer' 2>/dev/null || true
+for link in ~/.local/bin/remind-me ~/.config/omarchy/hooks/post-boot.d/omarchy-reminders ~/.claude/skills/remind-me; do
+  [[ -L $link ]] && rm "$link" && echo "removed: ${link/#$HOME/\~}"
+done
+exit 0

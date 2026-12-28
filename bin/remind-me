@@ -1,0 +1,327 @@
+#!/usr/bin/python3
+"""Reminders that open a window with what to do, and stay until they are done.
+
+One JSON file per reminder in ~/.local/state/omarchy-reminders/. Omarchy's post-boot hook
+runs `remind-me boot`; reminders with a time get a systemd user timer. Nothing runs in between.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(
+    os.environ.get("REMIND_ME_STATE")
+    or Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy-reminders"
+)
+SELF = str(Path(__file__).resolve())
+FORMAT = 1
+
+
+def boot_id():
+    return os.environ.get("REMIND_ME_BOOT_ID") or Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def now():
+    return datetime.now().astimezone().replace(microsecond=0)
+
+
+def parse_time(text):
+    """Anything `date -d` understands: "tomorrow 9:00", "2027-01-03 18:30", "2 hours"."""
+    result = subprocess.run(["date", "-d", text, "+%s"], capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"remind-me: can't read the time '{text}'")
+    return datetime.fromtimestamp(int(result.stdout)).astimezone()
+
+
+def next_after(at, span):
+    # The span goes first: after a time, `date` reads "+ 1" as a time zone.
+    following = parse_time(f"{span} {at:%Y-%m-%d %H:%M:%S}")
+    if following <= at:
+        sys.exit(f"remind-me: 'every {span}' doesn't move forward")
+    return following
+
+
+def path_of(rid):
+    if not re.fullmatch(r"[a-z0-9-]+", rid):
+        sys.exit(f"remind-me: no reminder '{rid}'")
+    return STATE / f"{rid}.json"
+
+
+def load(rid):
+    try:
+        return json.loads(path_of(rid).read_text())
+    except FileNotFoundError:
+        sys.exit(f"remind-me: no reminder '{rid}'")
+
+
+def load_all():
+    reminders = []
+    for path in sorted(STATE.glob("*.json")):
+        try:
+            reminders.append(json.loads(path.read_text()))
+        except ValueError:
+            print(f"remind-me: can't read {path}, skipped", file=sys.stderr)
+    return sorted(reminders, key=lambda r: (r["at"] is None, r["at"] or r["created"]))
+
+
+def save(reminder):
+    STATE.mkdir(parents=True, exist_ok=True)
+    path = path_of(reminder["id"])
+    draft = path.with_suffix(".tmp")
+    draft.write_text(json.dumps(reminder, indent=2, ensure_ascii=False) + "\n")
+    draft.replace(path)
+
+
+def is_due(reminder):
+    if reminder["at"]:
+        return datetime.fromisoformat(reminder["at"]) <= now()
+    return reminder["after_boot"] != boot_id()
+
+
+def when(reminder):
+    if is_due(reminder):
+        return "due now"
+    if not reminder["at"]:
+        return "after the next reboot"
+    text = datetime.fromisoformat(reminder["at"]).strftime("%a %Y-%m-%d %H:%M")
+    return text + (f", then every {reminder['every']}" if reminder["every"] else "")
+
+
+# Timers
+
+
+def disarm(rid):
+    subprocess.run(["systemctl", "--user", "stop", f"remind-me-{rid}.timer"], capture_output=True)
+
+
+def arm(reminder):
+    disarm(reminder["id"])
+    if not reminder["at"]:
+        return
+    # A calendar time, so time spent asleep counts and a missed one fires on waking.
+    at = datetime.fromisoformat(reminder["at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", f"--unit=remind-me-{reminder['id']}",
+         f"--on-calendar={at}", "--timer-property=AccuracySec=1s", SELF, "open", reminder["id"]],
+        check=True,
+    )  # fmt: skip
+
+
+# Changes
+
+
+def wait_for_boot(reminder):
+    reminder.update(at=None, after_boot=boot_id())
+    save(reminder)
+    arm(reminder)
+
+
+def wait_until(reminder, at):
+    reminder.update(at=at.isoformat(), after_boot=None)
+    save(reminder)
+    arm(reminder)
+
+
+def drop(rid):
+    disarm(rid)
+    path_of(rid).unlink(missing_ok=True)
+
+
+def finish(reminder):
+    """Done: gone, or on to its next time when it repeats."""
+    if not reminder["every"]:
+        return drop(reminder["id"])
+    at = datetime.fromisoformat(reminder["series"])
+    while at <= now():
+        at = next_after(at, reminder["every"])
+    reminder["series"] = at.isoformat()
+    wait_until(reminder, at)
+
+
+# The window
+
+
+def launch(rid):
+    return subprocess.Popen(
+        ["omarchy-launch-tui", "--app-id=org.omarchy.terminal", "--title=Reminder", SELF, "window", rid],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def has_transcript(session):
+    roots = {HOME / ".claude", Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")}
+    return any(next(root.glob(f"projects/*/{session}.jsonl"), None) for root in roots)
+
+
+def act(action):
+    """Turn this window into what comes after the reminder."""
+    folder = action["dir"] if os.path.isdir(action["dir"]) else HOME
+    os.chdir(folder)
+    if action["claude"]:
+        command = ["claude"]
+        # A session that is gone would end in an error, so start a fresh one instead.
+        if action["session"] and has_transcript(action["session"]):
+            command += ["--resume", action["session"]]
+        command += ["--", action["claude"]]
+    else:
+        command = ["bash", "-c", action["run"] + '\necho; read -rsn1 -p "Press a key to close."']
+    os.execvp(command[0], command)
+
+
+def window(rid):
+    reminder = load(rid)
+    lock = open(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"remind-me-{rid}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # already open in another window
+
+    print("\033[2J\033[H", end="")
+    print(f"\n  \033[1m{reminder['title']}\033[0m\n")
+    if reminder["text"]:
+        print("\n".join(f"  {line}".rstrip() for line in reminder["text"].splitlines()) + "\n")
+    print("  Closing this window keeps the reminder: it comes back after the next reboot.\n", flush=True)
+
+    action = reminder["action"]
+    done = reminder["done"] or ("Done, open Claude" if action and action["claude"] else "Done")
+    boot, hour, day, gone = "After the next reboot", "In an hour", "Tomorrow at this time", "Drop this reminder"
+    # The first choice is the one under Enter, so it is never one that loses the reminder.
+    later = [boot] if reminder["after_boot"] else [hour, day, boot]
+    picked = subprocess.run(
+        ["gum", "choose", "--header", "  Remind me again, or finish it:", *later, done, gone],
+        stdout=subprocess.PIPE, text=True,
+    ).stdout.strip()  # fmt: skip
+
+    if picked == boot:
+        wait_for_boot(reminder)
+    elif picked == hour:
+        wait_until(reminder, parse_time("1 hour"))
+    elif picked == day:
+        wait_until(reminder, parse_time("tomorrow"))
+    elif picked == gone:
+        drop(rid)
+    elif picked == done:
+        finish(reminder)
+        if action:
+            act(action)
+
+
+# Commands
+
+
+def add(args):
+    text = sys.stdin.read().strip() if args.text == "-" else (args.text or "")
+    if args.every and not args.at:
+        sys.exit("remind-me: --every needs --at for the first time")
+    if args.session and not args.claude:
+        sys.exit("remind-me: --session needs --claude")
+    at = parse_time(args.at) if args.at else None
+    if at and at <= now():
+        sys.exit(f"remind-me: {at:%Y-%m-%d %H:%M} has already passed")
+    if args.every:
+        next_after(at, args.every)  # refuse a span that can't work before saving
+
+    slug = re.sub(r"[^a-z0-9]+", "-", args.title.lower()).strip("-")[:40].strip("-") or "reminder"
+    rid, number = slug, 2
+    while path_of(rid).exists():
+        rid, number = f"{slug}-{number}", number + 1
+
+    action = None
+    if args.claude or args.run:
+        action = {"dir": os.path.abspath(args.dir), "claude": args.claude, "session": args.session, "run": args.run}
+    reminder = {
+        "format": FORMAT,
+        "id": rid,
+        "title": args.title,
+        "text": text,
+        "created": now().isoformat(),
+        "at": at.isoformat() if at else None,
+        "after_boot": None if at else boot_id(),
+        "every": args.every,
+        "series": at.isoformat() if args.every else None,
+        "done": args.done,
+        "action": action,
+    }
+    save(reminder)
+    try:
+        arm(reminder)
+    except (OSError, subprocess.CalledProcessError):
+        drop(rid)
+        sys.exit("remind-me: could not set the timer, nothing was saved")
+    print(f"{rid}: {when(reminder)}")
+
+
+def show_list(args):
+    reminders = load_all()
+    if args.json:
+        rows = [{**r, "due": is_due(r), "when": when(r)} for r in reminders]
+        print(json.dumps({"format": FORMAT, "reminders": rows}, indent=2, ensure_ascii=False))
+    elif not reminders:
+        print("No reminders.")
+    else:
+        for r in reminders:
+            print(f"{r['id']}\n  {r['title']}\n  {when(r)}")
+
+
+def boot(_args):
+    opened = []
+    for reminder in load_all():
+        if is_due(reminder):
+            opened.append(launch(reminder["id"]))
+        elif reminder["at"]:
+            arm(reminder)  # timers don't survive a reboot
+    for process in opened:
+        process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="remind-me", description="Reminders that open a window with what to do, and stay until they are done."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("add", help="add a reminder")
+    p.add_argument("title")
+    p.add_argument("--text", help="what to do, shown in the window; - reads it from standard input")
+    trigger = p.add_mutually_exclusive_group(required=True)
+    trigger.add_argument("--boot", action="store_true", help="after the next reboot")
+    trigger.add_argument("--at", metavar="TIME", help='a time `date -d` understands: "tomorrow 9:00", "2027-01-03 18:30"')
+    p.add_argument("--every", metavar="SPAN", help='repeat after --at: "1 week", "3 months"')
+    p.add_argument("--done", metavar="LABEL", help="wording of the Done choice")
+    after = p.add_mutually_exclusive_group()
+    after.add_argument("--claude", metavar="PROMPT", help="Done opens Claude with this prompt")
+    after.add_argument("--run", metavar="COMMAND", help="Done runs this shell command in the window")
+    p.add_argument("--session", metavar="ID", help="with --claude: continue this session")
+    p.add_argument("--dir", default=".", help="folder for --claude or --run (default: this one)")
+    p.set_defaults(call=add)
+
+    p = commands.add_parser("list", help="show the active reminders")
+    p.add_argument("--json", action="store_true", help="for other programs")
+    p.set_defaults(call=show_list)
+
+    for name, text, call in (
+        ("open", "open a reminder's window now", lambda a: (load(a.id), launch(a.id).wait())),
+        ("done", "finish a reminder; one that repeats moves to its next time", lambda a: finish(load(a.id))),
+        ("drop", "delete a reminder, also one that repeats", lambda a: (load(a.id), drop(a.id))),
+        ("window", "the window's content (used by open)", lambda a: window(a.id)),
+    ):
+        p = commands.add_parser(name, help=text)
+        p.add_argument("id")
+        p.set_defaults(call=call)
+
+    commands.add_parser("boot", help="open what is due and set timers (used by the post-boot hook)").set_defaults(call=boot)
+
+    args = parser.parse_args()
+    args.call(args)
+
+
+if __name__ == "__main__":
+    main()

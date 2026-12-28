@@ -1,0 +1,4 @@
+#!/bin/bash
+# omarchy-reminders: open what is due and set the timers again. In the background, because a
+# reminder's window stays open and the other post-boot hooks shouldn't wait for it.
+"$HOME/.local/bin/remind-me" boot &

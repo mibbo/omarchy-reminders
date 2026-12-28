@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Set up omarchy-reminders for this user. Safe to run again. Everything is linked, so a
+# `git pull` is enough to update.
+
+set -euo pipefail
+
+REPO=$(dirname "$(dirname "$(readlink -f "$0")")")
+
+link() {
+  mkdir -p "$(dirname "$2")"
+  if [[ -e $2 && ! -L $2 ]]; then
+    echo "skip: $2 exists and is not a link"
+  else
+    ln -sfn "$1" "$2"
+    echo "linked: ${2/#$HOME/\~}"
+  fi
+}
+
+for tool in omarchy-launch-tui gum systemd-run; do
+  command -v "$tool" >/dev/null || echo "warning: $tool is missing, reminders need it"
+done
+
+link "$REPO/bin/remind-me" "$HOME/.local/bin/remind-me"
+link "$REPO/hooks/post-boot" "$HOME/.config/omarchy/hooks/post-boot.d/omarchy-reminders"
+link "$REPO/skills/remind-me" "$HOME/.claude/skills/remind-me"

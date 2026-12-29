@@ -10,7 +10,7 @@ reminder. Options: `remind-me add --help`.
 
 ```sh
 remind-me add "Lid and fingerprint test" --boot --text - --done "I did the test" \
-  --claude "I did the lid test. Check the logs: did it sleep each time?" --session "$CLAUDE_CODE_SESSION_ID" <<'TEXT'
+  --claude "I did the lid test. Check the logs: did it sleep each time? Note the result in the lid entry in TWEAKS.md." --session "$CLAUDE_CODE_SESSION_ID" <<'TEXT'
 Do this before you open Claude.
 
 1. Unplug the charger and wait 15 seconds.
@@ -21,8 +21,8 @@ TEXT
 - **Write the text for someone who has forgotten this conversation:** what to do, in order, and what to look
   for. Keep lines under 75 characters.
 - **`--claude`** when you have to check or continue something once it is done. Write the prompt as the user
-  would say it, with what you must do next. `--session` brings this conversation back; leave it out when the
-  prompt is enough on its own.
+  would say it, with what you must do next and **where the result goes**: the exact file, ticket or ledger entry
+  to update. `--session` brings this conversation back; leave it out when the prompt is enough on its own.
 - **`--dir`** is the folder that session was started in, or Claude can't find it. The default is the current one.
 - **A repeating reminder** needs `--at` for its first time and `--every "1 week"`. Done moves it on, drop ends it.
 

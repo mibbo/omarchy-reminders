@@ -6,7 +6,8 @@ description: Reminders that survive a reboot and stay until done. Use when the u
 # Reminders
 
 `remind-me` opens a window with what to do, after the next reboot or at a time. Closing the window keeps the
-reminder. Options: `remind-me add --help`.
+reminder, and it comes back the next day (one about a reboot: after the next one). Options:
+`remind-me add --help`.
 
 ```sh
 remind-me add "Lid and fingerprint test" --boot --text - --done "I did the test" \

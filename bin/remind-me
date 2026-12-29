@@ -12,7 +12,8 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 HOME = Path.home()
@@ -38,6 +39,28 @@ def parse_time(text):
     if result.returncode:
         sys.exit(f"remind-me: can't read the time '{text}'")
     return datetime.fromtimestamp(int(result.stdout)).astimezone()
+
+
+def try_time(text):
+    """Like parse_time, but None when it can't be read."""
+    try:
+        return parse_time(text)
+    except SystemExit:
+        return None
+
+
+def typed_time(text, usual):
+    """A time typed in the window. A day without a time means `usual`, the reminder's own time of day."""
+    at = try_time(text)
+    if at and not re.search(r"hour|min|sec|now", text, re.IGNORECASE):
+        # `date` refuses two times of day, so this only works when the text has none.
+        day = try_time(f"{text} {usual:%H:%M:%S}")
+        at = on_day(at, usual) if day and f"{day:%H%M%S}" == f"{usual:%H%M%S}" else at
+    return at
+
+
+def on_day(day, clock):
+    return datetime.combine(day.date(), clock.time().replace(microsecond=0)).astimezone()
 
 
 def next_after(at, span):
@@ -98,20 +121,40 @@ def when(reminder):
 
 
 def disarm(rid):
-    subprocess.run(["systemctl", "--user", "stop", f"remind-me-{rid}.timer"], capture_output=True)
+    subprocess.run(["systemctl", "--user", "stop", f"remind-me-{rid}@*.timer"], capture_output=True)
+
+
+def set_timer(rid, at):
+    disarm(rid)
+    # A calendar time, so time spent asleep counts and a missed one fires on waking. The time is in the unit's
+    # name, because the timer that opened a window is still in use while that window sets the next one.
+    at = at.astimezone()
+    subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", f"--unit=remind-me-{rid}@{at:%Y%m%d%H%M%S}",
+         f"--on-calendar={at:%Y-%m-%d %H:%M:%S}", "--timer-property=AccuracySec=1s", SELF, "open", rid],
+        check=True,
+    )  # fmt: skip
 
 
 def arm(reminder):
     disarm(reminder["id"])
-    if not reminder["at"]:
-        return
-    # A calendar time, so time spent asleep counts and a missed one fires on waking.
-    at = datetime.fromisoformat(reminder["at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    subprocess.run(
-        ["systemd-run", "--user", "--quiet", "--collect", f"--unit=remind-me-{reminder['id']}",
-         f"--on-calendar={at}", "--timer-property=AccuracySec=1s", SELF, "open", reminder["id"]],
-        check=True,
-    )  # fmt: skip
+    if reminder["at"]:
+        set_timer(reminder["id"], datetime.fromisoformat(reminder["at"]))
+
+
+def come_back(reminder):
+    """Open a due reminder again the next day, at its own time of day. Returns that time, or None.
+
+    Set when the window opens, so that it also works when the window is closed or crashes. `at` stays as it was,
+    so the reminder still counts as due."""
+    if not (reminder["at"] and is_due(reminder)):
+        return None
+    again = on_day(now() + timedelta(days=1), datetime.fromisoformat(reminder["at"]).astimezone())
+    try:
+        set_timer(reminder["id"], again)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return again
 
 
 # Changes
@@ -178,6 +221,7 @@ def act(action):
 
 def window(rid):
     reminder = load(rid)
+    again = come_back(reminder)  # before the lock, so a window that stays open for days keeps its next time
     lock = open(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"remind-me-{rid}.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -188,17 +232,33 @@ def window(rid):
     print(f"\n  \033[1m{reminder['title']}\033[0m\n")
     if reminder["text"]:
         print("\n".join(f"  {line}".rstrip() for line in reminder["text"].splitlines()) + "\n")
-    print("  Closing this window keeps the reminder: it comes back after the next reboot.\n", flush=True)
+    if again:
+        back = f"it comes back tomorrow at {again:%H:%M}"
+    elif reminder["at"] and not is_due(reminder):
+        back = f"it opens {when(reminder)}"
+    else:
+        back = "it comes back after the next reboot"
+    print(f"  Closing this window keeps the reminder: {back}.\n", flush=True)
 
     action = reminder["action"]
     done = reminder["done"] or ("Done, open Claude" if action and action["claude"] else "Done")
-    boot, hour, day, gone = "After the next reboot", "In an hour", "Tomorrow at this time", "Drop this reminder"
+    boot, hour, day = "After the next reboot", "In an hour", "Tomorrow at this time"
+    other, gone = "Another time", "Drop this reminder"
     # The first choice is the one under Enter, so it is never one that loses the reminder.
-    later = [boot] if reminder["after_boot"] else [hour, day, boot]
-    picked = subprocess.run(
-        ["gum", "choose", "--header", "  Remind me again, or finish it:", *later, done, gone],
-        stdout=subprocess.PIPE, text=True,
-    ).stdout.strip()  # fmt: skip
+    later = [boot, other] if reminder["after_boot"] else [hour, day, other, boot]
+    while True:
+        picked = subprocess.run(
+            ["gum", "choose", "--header", "  Remind me again, or finish it:", *later, done, gone],
+            stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()  # fmt: skip
+        if picked != other:
+            break
+        at = ask_time(reminder)
+        if at:
+            wait_until(reminder, at)
+            print(f"  It opens {when(reminder)}.", flush=True)
+            time.sleep(float(os.environ.get("REMIND_ME_PAUSE") or 2))  # long enough to read which day it became
+            return
 
     if picked == boot:
         wait_for_boot(reminder)
@@ -212,6 +272,23 @@ def window(rid):
         finish(reminder)
         if action:
             act(action)
+
+
+def ask_time(reminder):
+    """The time the user types, asked again until it can be used. None goes back to the choices."""
+    usual = datetime.fromisoformat(reminder["at"] or "2000-01-01T09:00:00").astimezone()
+    header = "  When? Empty goes back."
+    while True:
+        text = subprocess.run(
+            ["gum", "input", "--header", header, "--placeholder", "friday, tomorrow 18:00, 2027-01-15 9:00"],
+            stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()  # fmt: skip
+        if not text:
+            return None
+        at = typed_time(text, usual)
+        if at and at > now():
+            return at
+        header = f"  {'That has passed' if at else 'I cannot read that'}. Try: friday 18:00, or 2027-01-15. Empty goes back."
 
 
 # Commands

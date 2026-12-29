@@ -24,8 +24,12 @@ class RemindMe(unittest.TestCase):
         stubs.mkdir()
         for name in ("systemctl", "systemd-run", "omarchy-launch-tui", "claude"):
             (stubs / name).write_text(f'#!/bin/bash\necho "{name} [$PWD] $*" >>"{self.log}"\n')
-        # Prints the choice that starts with $PICK, or fails like a closed window.
-        (stubs / "gum").write_text('#!/bin/bash\nfor a; do [[ $a == "$PICK"* ]] && echo "$a" && exit; done; exit 1\n')
+        # Prints the choice that starts with $PICK, or fails like a closed window. What is typed comes from $TYPE,
+        # one line each time; when it runs out, the choice becomes "nothing".
+        (stubs / "gum").write_text('#!/bin/bash\n'
+            'n=$(cat "$HOME/typed" 2>/dev/null || echo 0)\n'
+            'if [[ $1 == input ]]; then echo "$((++n))" >"$HOME/typed"; sed -n "${n}p" <<<"$TYPE"; exit; fi\n'
+            '[[ -n $TYPE && $n -gt $(wc -l <<<"$TYPE") ]] && exit 1\nfor a; do [[ $a == "$PICK"* ]] && echo "$a" && exit; done; exit 1\n')
         for stub in stubs.iterdir():
             stub.chmod(0o755)
         self.env = {
@@ -34,6 +38,7 @@ class RemindMe(unittest.TestCase):
             "PATH": f"{stubs}:/usr/bin",
             "REMIND_ME_STATE": str(self.state),
             "REMIND_ME_BOOT_ID": "boot-1",
+            "REMIND_ME_PAUSE": "0.01",
             "XDG_RUNTIME_DIR": str(self.home),
         }
         self.env.pop("CLAUDE_CONFIG_DIR", None)
@@ -107,6 +112,60 @@ class RemindMe(unittest.TestCase):
             self.run_tool("window", "call", PICK=pick)
             left = datetime.fromisoformat(self.reminders()[0]["at"]) - datetime.now().astimezone()
             self.assertAlmostEqual(left.total_seconds() / 3600, hours, delta=1.1 if hours == 24 else 0.05)
+
+    def test_a_closed_one_comes_back_the_next_day_and_stays_due(self):
+        self.run_tool("add", "Call", "--at", "1 hour")
+        self.make_due("call")
+        self.run_tool("window", "call", PICK="nothing")
+        due = datetime.fromisoformat(self.reminders()[0]["at"])
+        tomorrow = datetime.now() + timedelta(days=1)
+        self.assertIn(f"--on-calendar={tomorrow:%Y-%m-%d} {due:%H:%M:%S}", self.calls("systemd-run")[-1])
+        self.assertTrue(self.reminders()[0]["due"])
+
+    def test_opening_one_early_or_a_reboot_one_sets_no_timer(self):
+        self.run_tool("add", "Call", "--at", "1 hour")
+        self.run_tool("add", "Lid test", "--boot")
+        timers = self.calls("systemd-run")
+        self.run_tool("window", "call", PICK="nothing")
+        self.run_tool("window", "lid-test", PICK="nothing", REMIND_ME_BOOT_ID="boot-2")
+        self.assertEqual(self.calls("systemd-run"), timers)
+
+    def test_each_time_has_its_own_timer_name(self):
+        # systemd refuses a second timer with the name of the one that opened the window.
+        self.run_tool("add", "Call", "--at", "3 hours")
+        self.make_due("call")
+        self.run_tool("window", "call", PICK="In an hour")
+        names = [word for call in self.calls("systemd-run") for word in call.split() if word.startswith("--unit=")]
+        self.assertEqual(len(names), 3)
+        self.assertEqual(len(set(names)), 3)
+
+    def test_another_time(self):
+        self.run_tool("add", "Call", "--at", "tomorrow 9:30")
+        path = self.state / "call.json"
+        before = path.read_text()
+        tomorrow, later = (f"{datetime.now() + timedelta(days=n):%Y-%m-%d}" for n in (1, 5))
+        for typed, expected in (
+            ("tomorrow", f"{tomorrow}T09:30"),
+            ("5 days", f"{later}T09:30"),
+            ("2099-01-15", "2099-01-15T09:30"),
+            ("tomorrow 18:15", f"{tomorrow}T18:15"),
+            ("2099-01-15 6pm", "2099-01-15T18:00"),
+            ("2099-01-15 12am", "2099-01-15T00:00"),
+        ):
+            with self.subTest(typed):
+                path.write_text(before)
+                (self.home / "typed").unlink(missing_ok=True)
+                self.run_tool("window", "call", PICK="Another", TYPE=typed)
+                self.assertEqual(self.reminders()[0]["at"][:16], expected)
+
+    def test_another_time_asks_again_and_can_be_left(self):
+        self.run_tool("add", "Lid test", "--boot")
+        self.run_tool("window", "lid-test", PICK="Another", TYPE="whenever\nyesterday")
+        self.assertIsNone(self.reminders()[0]["at"])
+        (self.home / "typed").unlink()
+        self.run_tool("window", "lid-test", PICK="Another", TYPE="whenever\n2099-01-15")
+        self.assertEqual(self.reminders()[0]["at"][:16], "2099-01-15T09:00")
+        self.assertIsNone(self.reminders()[0]["after_boot"])
 
     def test_done_and_drop_remove_it(self):
         for pick in ("Done", "Drop"):
